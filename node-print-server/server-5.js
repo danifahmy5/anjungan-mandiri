@@ -157,6 +157,30 @@ const app = express();
 app.use(cors({ origin: ORIGIN === "*" ? true : ORIGIN }));
 app.use(bodyParser.json({ limit: "50mb" }));
 
+// Semua pekerjaan cetak harus melewati satu antrean. Beberapa endpoint
+// membuat PDF dengan nama file yang sengaja tetap (agar folder cetak tidak
+// menumpuk), sehingga request yang berjalan bersamaan dapat menimpa file
+// yang sedang dibaca SumatraPDF dan menyebabkan hasil cetak hilang/parsial.
+let printQueue = Promise.resolve();
+const PRINT_ROUTES = ["/print-raw", "/print-label", "/print-pdf", "/print-html"];
+
+app.use(PRINT_ROUTES, (req, res, next) => {
+  const queuedJob = printQueue.then(() => new Promise((resolve) => {
+    res.once("finish", resolve);
+    res.once("close", resolve);
+    next();
+  }));
+
+  // Error pada satu job tidak boleh menghentikan antrean berikutnya.
+  printQueue = queuedJob.catch((error) => {
+    logger.error("PRINT_QUEUE_ERROR", {
+      id: req.id || null,
+      error: error.message,
+      stack: error.stack,
+    });
+  });
+});
+
 // ==== Request logging middleware ====
 function summarizeBody(b) {
   if (!b || typeof b !== "object") return undefined;
@@ -858,7 +882,7 @@ app.post("/print-pdf", async (req, res) => {
 // ---- HTML -> PDF -> silent print ----
 // Body: { html: string, printer: string, width?: "80mm", heightPx?: number }
 app.post("/print-html", async (req, res) => {
-  const { html, printer, width = DEFAULT_WIDTH, heightPx } = req.body || {};
+  const { html, printer, width = DEFAULT_WIDTH, heightPx, copies = 1 } = req.body || {};
   if (!html || !printer) {
     return res.status(400).json({ success: false, error: "html and printer are required" });
   }
@@ -890,8 +914,20 @@ app.post("/print-html", async (req, res) => {
 
     const pdfPath = path.join(CETAK_DIR, HTML_PDF_FILENAME);
     fs.writeFileSync(pdfPath, pdfBuffer);
-    await printPdfWithQuotedPrinterName(pdfPath, { printer, scale: "noscale" });
-    logger.info("HTML_OK", { id: req.id, printer, width, heightPx: finalHeight, path: pdfPath });
+    const normalizedCopies = Number.isInteger(copies) && copies > 0 ? copies : 1;
+    await printPdfWithQuotedPrinterName(pdfPath, {
+      printer,
+      scale: "noscale",
+      copies: normalizedCopies,
+    });
+    logger.info("HTML_OK", {
+      id: req.id,
+      printer,
+      width,
+      heightPx: finalHeight,
+      copies: normalizedCopies,
+      path: pdfPath,
+    });
     res.json({
       success: true,
       message: `Sent HTML as PDF to ${printer} and saved to ${pdfPath}`,
